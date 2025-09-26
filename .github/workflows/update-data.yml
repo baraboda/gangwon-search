@@ -1,9 +1,8 @@
-name: Update Algolia from Google Sheets - Gangwon
+name: Update Algolia from Google Sheets
 on:
   schedule:
-    - cron: '0 0,12 * * *'  # 매일 자정, 정오 실행
-  workflow_dispatch:  # 수동 실행 가능
-
+    - cron: '0 0,12 * * *'  # 별 5개로 수정
+  workflow_dispatch:
 jobs:
   update:
     runs-on: ubuntu-latest
@@ -21,23 +20,14 @@ jobs:
           ALGOLIA_APP_ID: "${{ secrets.ALGOLIA_APP_ID }}"
           ALGOLIA_ADMIN_KEY: "${{ secrets.ALGOLIA_ADMIN_KEY }}"
         run: |
-          # Google Sheets에서 CSV 다운로드
-          curl -L "https://docs.google.com/spreadsheets/d/YOUR_SHEET_ID/export?format=csv&gid=0" > data.csv
+          curl -L "https://docs.google.com/spreadsheets/d/1j463VatYF0vmFVqeueRRmx2as6eBD9STYlUG-lASfQs/export?format=csv&gid=0" > data.csv
           
-          echo "===== CSV 파일 확인 ====="
-          echo "첫 3줄:"
-          head -n 3 data.csv
-          echo ""
-          echo "총 줄 수:"
-          wc -l data.csv
-          
-          # 패키지 설치
           npm init -y
-          npm install algoliasearch@4
+          npm install algoliasearch@4 csv-parser
           
-          # Algolia 업데이트 스크립트
           cat > update-algolia.js << 'EOF'
           const algoliasearch = require('algoliasearch');
+          const csv = require('csv-parser');
           const fs = require('fs');
           
           async function updateAlgolia() {
@@ -45,55 +35,32 @@ jobs:
               process.env.ALGOLIA_APP_ID,
               process.env.ALGOLIA_ADMIN_KEY
             );
-            const index = client.initIndex('gangwon');  // 강원도 인덱스
+            const index = client.initIndex('gangwon');  // ← 여기만 변경
             
-            // CSV 파일 읽기
-            const fileContent = fs.readFileSync('data.csv', 'utf8');
-            const lines = fileContent.split('\n');
-            const headers = lines[0].split(',');  // 쉼표 구분
             const records = [];
             
-            console.log('===== 파싱 시작 =====');
-            console.log('헤더:', headers);
-            console.log('전체 줄 수:', lines.length);
-            
-            // 데이터 파싱
-            for (let i = 1; i < lines.length; i++) {
-              if (lines[i].trim()) {
-                const values = lines[i].split(',');
-                const record = {};
-                
-                headers.forEach((header, index) => {
-                  const cleanHeader = header.trim();
-                  record[cleanHeader] = values[index] ? values[index].trim() : '';
-                });
-                
-                // 카드번호가 있는 경우만 처리
-                if (record['카드번호']) {
-                  // objectID를 고유하게 만들기 (중복 방지)
-                  record.objectID = record['카드번호'] + '_' + (i-1);
-                  records.push(record);
-                  
-                  // 첫 5개 레코드 샘플 출력
-                  if (records.length <= 5) {
-                    console.log(`레코드 ${records.length}: ${record['카드번호']} - ${record['현안제목']}`);
+            await new Promise((resolve, reject) => {
+              fs.createReadStream('data.csv')
+                .pipe(csv())
+                .on('data', (row) => {
+                  if (row['카드번호']) {
+                    row.objectID = row['카드번호'] + '_' + (row['파일명'] || records.length);
+                    records.push(row);
                   }
-                }
-              }
+                })
+                .on('end', resolve)
+                .on('error', reject);
+            });
+            
+            console.log('파싱된 레코드 수:', records.length);
+            if (records.length > 0) {
+              console.log('첫 번째 레코드:', JSON.stringify(records[0], null, 2));
             }
             
-            console.log(`\n파싱 완료: 총 ${records.length}개 레코드`);
-            
             if (records.length > 0) {
-              // 기존 데이터 모두 삭제
-              try {
-                await index.clearObjects();
-                console.log('✅ 기존 데이터 삭제 완료');
-              } catch (error) {
-                console.log('기존 데이터 없음 또는 삭제 실패:', error.message);
-              }
+              await index.clearObjects();
+              console.log('기존 데이터 삭제 완료');
               
-              // 100개씩 배치로 업로드
               const batchSize = 100;
               let totalUploaded = 0;
               
@@ -104,42 +71,21 @@ jobs:
                   totalUploaded += batch.length;
                   console.log(`배치 ${Math.floor(i/batchSize) + 1}: ${batch.length}개 업로드 (총 ${totalUploaded}/${records.length})`);
                 } catch (error) {
-                  console.error(`❌ 배치 ${Math.floor(i/batchSize) + 1} 실패:`, error.message);
+                  console.error(`배치 ${Math.floor(i/batchSize) + 1} 실패:`, error);
                 }
               }
               
-              console.log(`\n✅ Algolia 업데이트 완료!`);
-              console.log(`총 ${totalUploaded}개 레코드 업로드됨`);
-              
-              // 통계 출력
-              const categories = {};
-              records.forEach(r => {
-                const cat = r['분류'] || '미분류';
-                categories[cat] = (categories[cat] || 0) + 1;
-              });
-              
-              console.log('\n===== 카테고리별 통계 =====');
-              Object.entries(categories).forEach(([cat, count]) => {
-                console.log(`${cat}: ${count}개`);
-              });
-              
+              console.log(`✅ Algolia 업데이트 완료: 총 ${totalUploaded}개`);
             } else {
-              console.error('❌ 파싱된 레코드가 없습니다');
-              console.error('CSV 파일 형식을 확인하세요');
+              console.error('파싱된 레코드가 없습니다');
               process.exit(1);
             }
           }
           
-          // 실행
-          updateAlgolia()
-            .then(() => {
-              console.log('\n🎉 모든 작업 완료!');
-            })
-            .catch(error => {
-              console.error('\n❌ 실행 실패:', error);
-              process.exit(1);
-            });
+          updateAlgolia().catch(error => {
+            console.error('실행 실패:', error);
+            process.exit(1);
+          });
           EOF
           
-          # 스크립트 실행
           node update-algolia.js
